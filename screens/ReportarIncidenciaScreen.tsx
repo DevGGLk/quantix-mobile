@@ -18,6 +18,9 @@ import type { RootStackNavigation } from '../types/navigation';
 import { supabase } from '../lib/supabase';
 import { theme } from '../lib/theme';
 import { useAuth } from '../lib/AuthContext';
+import { esRechazoPorPermiso, mensajeSinAcceso } from '../lib/acceso';
+import { hayAlguienMas } from '../lib/equipoVisible';
+import { AvisoEquipoNoVisible } from '../components/AvisoEquipoNoVisible';
 import { errorMessage } from '../lib/errorMessage';
 import {
   DISCIPLINARY_ADMIN_INCIDENT_TYPES,
@@ -34,12 +37,19 @@ export default function ReportarIncidenciaScreen() {
   const navigation = useNavigation<RootStackNavigation>();
   const insets = useSafeAreaInsets();
   const headerHeight = useHeaderHeight();
-  const { session, profile, employee } = useAuth();
+  const { session, employee, puede, accesoListo } = useAuth();
 
-  const [role, setRole] = useState<string | null>(null);
-  const [companyId, setCompanyId] = useState<string | null>(null);
+  // Por permiso (acceso_mio): Cumplimiento y Disciplina con edición en la empresa del expediente.
+  const companyId = employee?.company_id ?? null;
+  const allowed: boolean | null = !session?.user?.id
+    ? false
+    : accesoListo
+      ? puede('discipline', 'write', companyId)
+      : null;
   const [employees, setEmployees] = useState<ProfileOption[]>([]);
   const [loadingEmployees, setLoadingEmployees] = useState(true);
+  /** Tiene el permiso, pero la base aún no le deja leer al personal (lectura por rol hasta F5/F6). */
+  const [equipoNoVisible, setEquipoNoVisible] = useState(false);
   const [selectedEmployee, setSelectedEmployee] = useState<ProfileOption | null>(null);
   const [tipo, setTipo] = useState<DisciplinaryAdminIncidentTypeId>(
     DISCIPLINARY_ADMIN_INCIDENT_TYPES[0].id
@@ -50,24 +60,10 @@ export default function ReportarIncidenciaScreen() {
   useEffect(() => {
     let isMounted = true;
 
-    async function checkAuth() {
+    async function loadEmployees() {
       try {
-        const userId = session?.user?.id ?? null;
-        if (!userId) {
-          if (isMounted) setRole(null);
-          return;
-        }
-
-        const r = String(profile?.role ?? '').toLowerCase();
-        const allowed = r === 'admin' || r === 'manager' || r === 'superadmin';
-        if (!isMounted) return;
-        setRole(allowed ? r : null);
-        setCompanyId(employee?.company_id ?? null);
-
-        if (!allowed) {
-          if (isMounted) setEmployees([]);
-          return;
-        }
+        setLoadingEmployees(true);
+        setEquipoNoVisible(false);
 
         const { data: empData, error: empError } = await supabase
           .from('employees')
@@ -88,17 +84,19 @@ export default function ReportarIncidenciaScreen() {
         }
 
         if (isMounted) {
-          const opts: ProfileOption[] = (empData ?? []).map((row: Record<string, unknown>) => ({
+          const rows = (empData ?? []) as Record<string, unknown>[];
+          const opts: ProfileOption[] = rows.map((row) => ({
             id: String(row.id ?? ''),
             first_name: typeof row.first_name === 'string' ? row.first_name : null,
             last_name: typeof row.last_name === 'string' ? row.last_name : null,
           }));
           setEmployees(opts);
+          // Regla 1: si la base solo le deja verse a sí mismo, no hay a quién elegir.
+          setEquipoNoVisible(!hayAlguienMas(rows, session?.user?.id ?? ''));
         }
       } catch (e) {
-        console.error('ReportarIncidencia checkAuth:', e);
+        console.error('ReportarIncidencia loadEmployees:', e);
         if (isMounted) {
-          setRole(null);
           setEmployees([]);
           Alert.alert(
             'Error de Conexión',
@@ -110,11 +108,12 @@ export default function ReportarIncidenciaScreen() {
       }
     }
 
-    checkAuth();
+    if (allowed) void loadEmployees();
+    else setEmployees([]);
     return () => {
       isMounted = false;
     };
-  }, [session?.user?.id, profile?.role, employee?.company_id]);
+  }, [allowed, session?.user?.id, employee?.company_id]);
 
   const handleGuardar = async () => {
     if (!selectedEmployee) {
@@ -155,13 +154,22 @@ export default function ReportarIncidenciaScreen() {
       ]);
     } catch (e: unknown) {
       console.error('Error al guardar incidencia:', e);
+      if (esRechazoPorPermiso(e)) {
+        // F2c: la pantalla se abre por permiso, pero la base todavía guarda incidencias solo con
+        // Nómina con edición o liderazgo corporativo (disciplinary_records_admin_all) hasta F5/F6.
+        Alert.alert(
+          'No se guardó',
+          'Tienes el permiso «Cumplimiento y Disciplina», pero por ahora registrar incidencias y méritos lo hace RRHH. Pídele a RRHH que la registre; tu descripción sigue aquí para que la copies.'
+        );
+        return;
+      }
       Alert.alert('Error', errorMessage(e) || 'No se pudo guardar.');
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  if (loadingEmployees && !role) {
+  if (allowed === null || (allowed && loadingEmployees)) {
     return (
       <View style={[styles.container, styles.centered, { paddingTop: insets.top }]}>
         <ActivityIndicator size="large" color={theme.primary} />
@@ -170,13 +178,25 @@ export default function ReportarIncidenciaScreen() {
     );
   }
 
-  if (role === null && !loadingEmployees) {
+  if (!allowed) {
     return (
       <View style={[styles.container, styles.centered, { paddingTop: insets.top }]}>
-        <Text style={styles.unauthorizedText}>No tienes permiso para acceder a esta pantalla.</Text>
+        <Text style={styles.unauthorizedText}>{mensajeSinAcceso('discipline', 'write')}</Text>
         <TouchableOpacity style={styles.backBtn} onPress={() => navigation.goBack()}>
           <Text style={styles.backBtnText}>Volver</Text>
         </TouchableOpacity>
+      </View>
+    );
+  }
+
+  if (equipoNoVisible) {
+    return (
+      <View style={[styles.container, styles.centered, { paddingTop: insets.top }]}>
+        <AvisoEquipoNoVisible
+          titulo="Todavía no puedes elegir a tu personal aquí"
+          texto="Tienes el permiso «Cumplimiento y Disciplina», pero la lista del personal sale del directorio de RRHH, que por ahora en la app solo leen administración y RRHH. Pídele a RRHH que registre la incidencia o el mérito por ti."
+          acciones={[{ etiqueta: 'Volver', onPress: () => navigation.goBack() }]}
+        />
       </View>
     );
   }

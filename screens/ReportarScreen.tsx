@@ -18,6 +18,7 @@ import type { RootStackNavigation } from '../types/navigation';
 import { supabase } from '../lib/supabase';
 import { theme } from '../lib/theme';
 import { useAuth } from '../lib/AuthContext';
+import { fetchJobTitleNames } from '../lib/api';
 import { errorMessage } from '../lib/errorMessage';
 import {
   EMPLOYEE_INCIDENT_UI_OPTIONS,
@@ -32,18 +33,15 @@ type EmployeeCollaboratorRow = {
   user_id?: unknown;
   first_name?: unknown;
   last_name?: unknown;
-};
-
-type ProfileRoleRow = {
-  id?: unknown;
-  role?: unknown;
+  job_title_id?: unknown;
 };
 
 interface Collaborator {
   id: string;
   first_name?: string | null;
   last_name?: string | null;
-  role?: string | null;
+  /** Cargo del expediente (`job_titles.name`), no el rol de usuario. */
+  cargo?: string | null;
 }
 
 export default function ReportarScreen() {
@@ -95,50 +93,27 @@ export default function ReportarScreen() {
 
         const { data: empRows, error: empErr } = await supabase
           .from('employee_directory_public')
-          .select('id, user_id, first_name, last_name')
+          .select('id, user_id, first_name, last_name, job_title_id')
           .eq('company_id', companyId)
           .neq('user_id', viewerUserId);
 
         if (empErr) throw empErr;
 
         const empList = (empRows ?? []) as EmployeeCollaboratorRow[];
-        const profileIds = empList
-          .map((r) => r.user_id)
-          .filter((x): x is string => typeof x === 'string' && x.length > 0);
-
-        const rolesByUserId = new Map<string, string | null>();
-        if (profileIds.length) {
-          const { data: profRows, error: profErr } = await supabase
-            .from('profiles')
-            .select('id, role')
-            .in('id', profileIds);
-          if (!profErr) {
-            for (const r of (profRows ?? []) as ProfileRoleRow[]) {
-              const id = typeof r.id === 'string' ? r.id : '';
-              if (id) {
-                const role = typeof r.role === 'string' ? r.role : null;
-                rolesByUserId.set(id, role);
-              }
-            }
-          } else {
-            console.warn('ReportarScreen roles:', profErr.message);
-            if (isMounted) {
-              Alert.alert(
-                'Aviso',
-                'Se cargó el listado de compañeros, pero no pudimos obtener sus cargos (conexión o permisos). Puedes continuar con el reporte.'
-              );
-            }
-          }
-        }
+        // Debajo del nombre va el cargo (como en el directorio), no el rol de usuario. Si no se
+        // puede leer, el reporte sigue igual: el cargo solo ayuda a reconocer a la persona.
+        const cargos = await fetchJobTitleNames(
+          empList.map((r) => (typeof r.job_title_id === 'string' ? r.job_title_id : ''))
+        );
 
         const list: Collaborator[] = empList.map((r) => {
           const rowId = typeof r.id === 'string' ? r.id : String(r.id ?? '');
-          const uid = typeof r.user_id === 'string' ? r.user_id : String(r.user_id ?? '');
+          const jobTitleId = typeof r.job_title_id === 'string' ? r.job_title_id : '';
           return {
             id: rowId,
             first_name: typeof r.first_name === 'string' ? r.first_name : null,
             last_name: typeof r.last_name === 'string' ? r.last_name : null,
-            role: rolesByUserId.get(uid) ?? null,
+            cargo: cargos.get(jobTitleId) ?? null,
           };
         });
 
@@ -282,7 +257,7 @@ export default function ReportarScreen() {
         <Text style={[styles.collaboratorName, isActive && styles.collaboratorNameActive]}>
           {fullName}
         </Text>
-        {!!c.role && <Text style={styles.collaboratorRole}>{c.role}</Text>}
+        {!!c.cargo && <Text style={styles.collaboratorCargo}>{c.cargo}</Text>}
       </TouchableOpacity>
     );
   };
@@ -456,7 +431,7 @@ const styles = StyleSheet.create({
   collaboratorNameActive: {
     color: theme.primary,
   },
-  collaboratorRole: {
+  collaboratorCargo: {
     marginTop: 2,
     fontSize: 12,
     color: theme.textSecondary,

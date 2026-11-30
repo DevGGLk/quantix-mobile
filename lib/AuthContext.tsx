@@ -11,6 +11,15 @@ import type { PostgrestError, Session } from '@supabase/supabase-js';
 
 import { supabase } from './supabase';
 import { hasOperativeEmployeeRecord } from './api';
+import {
+  leerAccesoMio,
+  puedeAlgunaEn,
+  puedeEn,
+  type ModuloAcceso,
+  type NivelAcceso,
+  type NivelesPorEmpresa,
+  type PuertaAcceso,
+} from './acceso';
 
 /** Evita sesiones colgadas si la red o PostgREST no responden. */
 const PROFILE_FETCH_TIMEOUT_MS = 20_000;
@@ -28,8 +37,44 @@ function withTimeout<T>(promiseLike: PromiseLike<T>, ms: number, label: string):
   });
 }
 
+/**
+ * `role` ya no decide qué pantallas se ven (eso es `puede`, con acceso_mio). Queda solo para el
+ * filtro por sucursal del Centro de Mando, que sigue la RLS por rol hasta F3/F6.
+ */
 const PROFILE_COLUMNS =
   'id, email, first_name, last_name, role, holding_id, company_id';
+
+type AccesoCargado = { niveles: NivelesPorEmpresa; error: string | null };
+
+const ACCESO_ERROR_MSG =
+  'No pudimos cargar tus permisos, así que las pantallas de gestión no se muestran. Desliza hacia abajo para reintentar; si sigue igual, revisa tu conexión.';
+
+/**
+ * Permisos por empresa desde `acceso_mio()`. Si la RPC no existe o falla, falla cerrado: sin
+ * pantallas de gestión; lo propio (marcar, Mi portal) no depende de esto.
+ */
+async function cargarAccesoMio(): Promise<AccesoCargado> {
+  try {
+    const { data, error } = await withTimeout(
+      supabase.rpc('acceso_mio'),
+      PROFILE_FETCH_TIMEOUT_MS,
+      'acceso_mio'
+    );
+    if (error) {
+      console.warn('[AuthContext] acceso_mio falló; sin pantallas de gestión.', {
+        code: error.code,
+        message: error.message,
+      });
+      return { niveles: {}, error: ACCESO_ERROR_MSG };
+    }
+    return { niveles: leerAccesoMio(data), error: null };
+  } catch (e) {
+    console.warn('[AuthContext] acceso_mio sin respuesta; sin pantallas de gestión.', {
+      message: e instanceof Error ? e.message : String(e),
+    });
+    return { niveles: {}, error: ACCESO_ERROR_MSG };
+  }
+}
 
 const EMPLOYEE_COLUMNS =
   'id, user_id, company_id, branch_id, department_id, job_title_id, first_name, last_name, hire_date, salary, national_id, employee_code, employment_status, created_at, onboarding_completed, is_gps_tracking_enabled, requires_live_tracking, gps_refresh_rate_seconds';
@@ -199,6 +244,7 @@ export type ProfileRecord = {
   /** Nombre en `profiles` (fuente principal en Mi Portal / auth). */
   first_name: string | null;
   last_name: string | null;
+  /** Rol de usuario. No lo uses para mostrar u ocultar: para eso está `puede` (permisos). */
   role: string | null;
   holding_id: string | null;
   /** Empresa del perfil (auth); se usa para elegir expediente si hay varios `employees`. */
@@ -259,8 +305,21 @@ export type AuthContextValue = {
    * `null` cuando la sesión no aplica o la última recarga fue correcta.
    */
   recordsError: string | null;
+  /** Nivel de cada módulo en cada empresa del alcance (`acceso_mio()`); `{}` si falló. */
+  niveles: NivelesPorEmpresa;
+  /**
+   * ¿Puede ver (`read`) o cambiar (`write`) ese módulo? Sin `empresaId`, en la empresa del
+   * expediente (o la del perfil si no tiene). Falla cerrado mientras carga o si la RPC falló.
+   */
+  puede: (modulo: ModuloAcceso, nivel: NivelAcceso, empresaId?: string | null) => boolean;
+  /** Igual que `puede`, pero basta una de las puertas. */
+  puedeAlguna: (puertas: PuertaAcceso[], empresaId?: string | null) => boolean;
+  /** `acceso_mio` ya respondió en esta sesión (bien o mal). Antes de eso `puede` da false. */
+  accesoListo: boolean;
+  /** Mensaje si no se pudieron cargar los permisos (con qué hacer); `null` si cargaron. */
+  accesoError: string | null;
   refresh: () => Promise<AuthRecordsSnapshot | null>;
-  /** Igual que `refresh`: vuelve a cargar `profiles` y `employees`. */
+  /** Igual que `refresh`: vuelve a cargar `profiles`, `employees` y los permisos. */
   refreshProfile: () => Promise<AuthRecordsSnapshot | null>;
 };
 
@@ -282,6 +341,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [profile, setProfile] = useState<ProfileRecord | null>(null);
   const [employee, setEmployee] = useState<EmployeeRecord | null>(null);
   const [recordsError, setRecordsError] = useState<string | null>(null);
+  const [niveles, setNiveles] = useState<NivelesPorEmpresa>({});
+  const [accesoError, setAccesoError] = useState<string | null>(null);
+  /** Ya respondió acceso_mio (bien o mal) para esta sesión; al recargar se conserva lo anterior. */
+  const [accesoListo, setAccesoListo] = useState(false);
+  /** Solo vale la última carga de permisos (evita que una respuesta vieja pise a la nueva). */
+  const accesoSeqRef = useRef(0);
+
+  const recargarAcceso = useCallback(() => {
+    const seq = ++accesoSeqRef.current;
+    void cargarAccesoMio().then((a) => {
+      if (seq !== accesoSeqRef.current) return;
+      setNiveles(a.niveles);
+      setAccesoError(a.error);
+      setAccesoListo(true);
+    });
+  }, []);
 
   useEffect(() => {
     let isMounted = true;
@@ -375,9 +450,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setProfile(null);
       setEmployee(null);
       setRecordsError(null);
+      accesoSeqRef.current += 1;
+      setNiveles({});
+      setAccesoError(null);
+      setAccesoListo(false);
       return { profile: null, employee: null };
     }
 
+    // Permisos aparte: no frenan la carga de la app ni el marcaje (`puede` da false mientras tanto).
+    recargarAcceso();
     setIsRecordsLoading(true);
     let pErr: PostgrestError | null = null;
     let eErr: PostgrestError | null = null;
@@ -581,12 +662,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setIsRecordsLoading(false);
     }
-  }, [session?.user?.id]);
+  }, [session?.user?.id, recargarAcceso]);
 
   useEffect(() => {
     // En cada cambio de sesión, refrescamos el perfil + employee.
     void refresh();
   }, [refresh]);
+
+  /** Sin empresa explícita: la del expediente (o la del perfil para cuentas sin expediente). */
+  const empresaPropia = employee?.company_id ?? profile?.company_id ?? null;
+
+  const puede = useCallback(
+    (modulo: ModuloAcceso, nivel: NivelAcceso, empresaId?: string | null) =>
+      puedeEn(niveles, modulo, nivel, empresaId ?? empresaPropia),
+    [niveles, empresaPropia]
+  );
+
+  const puedeAlguna = useCallback(
+    (puertas: PuertaAcceso[], empresaId?: string | null) =>
+      puedeAlgunaEn(niveles, puertas, empresaId ?? empresaPropia),
+    [niveles, empresaPropia]
+  );
 
   const value = useMemo<AuthContextValue>(
     () => ({
@@ -598,10 +694,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       employeeRecord: employee,
       isOperativeEmployee: hasOperativeEmployeeRecord(employee),
       recordsError,
+      niveles,
+      puede,
+      puedeAlguna,
+      accesoListo,
+      accesoError,
       refresh,
       refreshProfile: refresh,
     }),
-    [session, isSessionLoading, isRecordsLoading, profile, employee, recordsError, refresh]
+    [
+      session,
+      isSessionLoading,
+      isRecordsLoading,
+      profile,
+      employee,
+      recordsError,
+      niveles,
+      puede,
+      puedeAlguna,
+      accesoListo,
+      accesoError,
+      refresh,
+    ]
   );
 
   const authDebugSig = JSON.stringify({

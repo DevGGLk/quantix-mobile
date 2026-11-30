@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import {
   View,
   Text,
@@ -19,54 +19,26 @@ import type { RootStackNavigation } from '../types/navigation';
 import { supabase } from '../lib/supabase';
 import { theme } from '../lib/theme';
 import { useAuth } from '../lib/AuthContext';
+import { esRechazoPorPermiso, mensajeSinAcceso } from '../lib/acceso';
 import { errorMessage } from '../lib/errorMessage';
 
 export default function CrearAnuncioScreen() {
   const navigation = useNavigation<RootStackNavigation>();
   const insets = useSafeAreaInsets();
   const headerHeight = useHeaderHeight();
-  const { session, profile, employee } = useAuth();
+  const { session, employee, puede, accesoListo } = useAuth();
 
-  const [allowed, setAllowed] = useState<boolean | null>(null);
-  const [companyId, setCompanyId] = useState<string | null>(null);
+  // Por permiso (acceso_mio), en la empresa del expediente, que es donde se publica.
+  const companyId = employee?.company_id ?? null;
+  const allowed: boolean | null = !session?.user?.id
+    ? false
+    : accesoListo
+      ? puede('communications', 'write', companyId)
+      : null;
   const [titulo, setTitulo] = useState('');
   const [contenido, setContenido] = useState('');
   const [urgente, setUrgente] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
-
-  useEffect(() => {
-    let isMounted = true;
-
-    async function checkAuth() {
-      try {
-        const userId = session?.user?.id ?? null;
-        if (!userId) {
-          if (isMounted) setAllowed(false);
-          return;
-        }
-
-        const r = String(profile?.role ?? '').toLowerCase();
-        const isAdminOrSuper = r === 'admin' || r === 'superadmin';
-        if (isMounted) {
-          setAllowed(isAdminOrSuper);
-          setCompanyId(employee?.company_id ?? null);
-        }
-      } catch (_e) {
-        if (isMounted) {
-          setAllowed(false);
-          Alert.alert(
-            'Error de Conexión',
-            'No pudimos cargar esta información. Por favor, revisa tu internet o intenta de nuevo más tarde.'
-          );
-        }
-      }
-    }
-
-    checkAuth();
-    return () => {
-      isMounted = false;
-    };
-  }, [session?.user?.id, profile?.role, employee?.company_id]);
 
   const handlePublicar = async () => {
     if (!titulo.trim()) {
@@ -101,6 +73,15 @@ export default function CrearAnuncioScreen() {
       ]);
     } catch (e: unknown) {
       console.error('Error al publicar anuncio:', e);
+      if (esRechazoPorPermiso(e)) {
+        // F2c: la pantalla se abre por permiso, pero la base todavía deja publicar solo a
+        // administración y RRHH de la empresa (company_announcements_write_admin) hasta F5/F6.
+        Alert.alert(
+          'No se publicó',
+          'Tienes el permiso «Comunicaciones», pero por ahora publicar anuncios lo hacen administración y RRHH de tu empresa. Pídele a RRHH que lo publique; tu texto sigue aquí para que lo copies.'
+        );
+        return;
+      }
       Alert.alert('Error', errorMessage(e) || 'No se pudo publicar el anuncio.');
     } finally {
       setIsSubmitting(false);
@@ -120,7 +101,7 @@ export default function CrearAnuncioScreen() {
     return (
       <View style={[styles.container, styles.centered, { paddingTop: insets.top }]}>
         <Text style={styles.unauthorizedText}>
-          No tienes permiso para publicar anuncios.
+          {mensajeSinAcceso('communications', 'write')}
         </Text>
         <TouchableOpacity style={styles.backBtn} onPress={() => navigation.goBack()}>
           <Text style={styles.backBtnText}>Volver</Text>
