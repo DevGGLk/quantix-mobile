@@ -17,6 +17,8 @@ import { supabase } from '../lib/supabase';
 import { theme } from '../lib/theme';
 import { useAuth } from '../lib/AuthContext';
 import { errorMessage } from '../lib/errorMessage';
+import { urlWeb, veoAlPersonal } from '../lib/equipoVisible';
+import { AvisoEquipoNoVisible, type AccionAviso } from '../components/AvisoEquipoNoVisible';
 
 type SolicitudPendiente = {
   id: string;
@@ -77,7 +79,15 @@ function employeeName(emp: { first_name?: string | null; last_name?: string | nu
 export default function AdminDashboardScreen() {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation<RootStackNavigation>();
-  const { session, profile, employee } = useAuth();
+  // `profile.role` queda solo para el filtro por sucursal (RLS por rol hasta F3/F6); qué botones
+  // se ven lo decide el permiso (acceso_mio), en la empresa del expediente.
+  const { session, profile, employee, puede } = useAuth();
+  const puedeMapa = puede('tracking', 'read');
+  const puedeIncidencia = puede('discipline', 'write');
+  const puedeAnuncio = puede('communications', 'write');
+  const puedeAsistencia = puede('attendance', 'read');
+  /** Tiene permiso para entrar, pero la base aún no le deja leer al personal (por rol hasta F5/F6). */
+  const [equipoNoVisible, setEquipoNoVisible] = useState(false);
 
   const [tardanzasHoy, setTardanzasHoy] = useState(0);
   const [solicitudesPendientes, setSolicitudesPendientes] = useState<SolicitudPendiente[]>([]);
@@ -438,6 +448,28 @@ export default function AdminDashboardScreen() {
     };
   }, [session?.user?.id, profile?.role, employee?.company_id, employee?.branch_id]);
 
+  // Regla 1: si la base solo le deja verse a sí mismo, las cifras del equipo salen en cero.
+  useEffect(() => {
+    let vivo = true;
+    const uid = session?.user?.id ?? null;
+    const cid = employee?.company_id ?? null;
+    if (!uid || !cid) {
+      setEquipoNoVisible(false);
+      return;
+    }
+    void veoAlPersonal(cid, uid).then((veo) => {
+      if (vivo) setEquipoNoVisible(veo === false);
+    });
+    return () => {
+      vivo = false;
+    };
+  }, [session?.user?.id, employee?.company_id]);
+
+  const accionesAviso: AccionAviso[] = [
+    { etiqueta: 'Abrir «Por aprobar»', onPress: () => navigation.navigate('PorAprobar') },
+    ...(puedeAsistencia ? [{ etiqueta: 'Ver Asistencia en la web', url: urlWeb('/asistencia') }] : []),
+  ];
+
   return (
     <View style={[styles.container, { paddingTop: insets.top }]}>
       <ScrollView
@@ -450,29 +482,47 @@ export default function AdminDashboardScreen() {
           <Text style={styles.subtitle}>{formatHoy()}</Text>
         </View>
 
-        <TouchableOpacity
-          style={styles.radarGpsButton}
-          activeOpacity={0.85}
-          onPress={() => navigation.navigate('MapaEmpleados')}
-        >
-          <Text style={styles.radarGpsButtonText}>🗺️ Radar GPS en Vivo</Text>
-        </TouchableOpacity>
+        {equipoNoVisible && (
+          <View style={styles.avisoWrap}>
+            <AvisoEquipoNoVisible
+              titulo="Todavía no ves a tu equipo completo aquí"
+              texto={`Tienes permiso para entrar al Centro de Mando, pero las cifras del equipo salen del directorio de RRHH, que por ahora en la app solo leen administración y RRHH. Por eso varias salen en cero. Lo que te toca aprobar está en «Por aprobar»${
+                puedeAsistencia ? '; la asistencia de tu personal la ves completa en la web, en Asistencia.' : '.'
+              }`}
+              acciones={accionesAviso}
+            />
+          </View>
+        )}
 
-        <TouchableOpacity
-          style={styles.incidenciaButton}
-          activeOpacity={0.85}
-          onPress={() => navigation.navigate('ReportarIncidencia')}
-        >
-          <Text style={styles.radarGpsButtonText}>🚩 Reportar Incidencia/Mérito</Text>
-        </TouchableOpacity>
+        {puedeMapa && (
+          <TouchableOpacity
+            style={styles.radarGpsButton}
+            activeOpacity={0.85}
+            onPress={() => navigation.navigate('MapaEmpleados')}
+          >
+            <Text style={styles.radarGpsButtonText}>🗺️ Radar GPS en Vivo</Text>
+          </TouchableOpacity>
+        )}
 
-        <TouchableOpacity
-          style={styles.anuncioButton}
-          activeOpacity={0.85}
-          onPress={() => navigation.navigate('CrearAnuncio')}
-        >
-          <Text style={styles.radarGpsButtonText}>📢 Publicar Nuevo Anuncio</Text>
-        </TouchableOpacity>
+        {puedeIncidencia && (
+          <TouchableOpacity
+            style={styles.incidenciaButton}
+            activeOpacity={0.85}
+            onPress={() => navigation.navigate('ReportarIncidencia')}
+          >
+            <Text style={styles.radarGpsButtonText}>🚩 Reportar Incidencia/Mérito</Text>
+          </TouchableOpacity>
+        )}
+
+        {puedeAnuncio && (
+          <TouchableOpacity
+            style={styles.anuncioButton}
+            activeOpacity={0.85}
+            onPress={() => navigation.navigate('CrearAnuncio')}
+          >
+            <Text style={styles.radarGpsButtonText}>📢 Publicar Nuevo Anuncio</Text>
+          </TouchableOpacity>
+        )}
 
         {loading ? (
           <View style={styles.loadingRow}>
@@ -692,6 +742,9 @@ const styles = StyleSheet.create({
   },
   header: {
     marginBottom: 24,
+  },
+  avisoWrap: {
+    marginBottom: 16,
   },
   title: {
     fontSize: 24,

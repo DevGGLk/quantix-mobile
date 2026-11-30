@@ -135,9 +135,9 @@ export default function PerfilScreen() {
         const nombre =
           [nombreFirst, nombreLast].filter(Boolean).join(' ').trim() || 'Empleado';
         // Cargo: fuente de verdad es `job_titles.name` (p. ej. "CEO"), igual que la web `/perfil`.
-        // `authProfile.role` (admin/hr/ceo) es solo el rol de permisos y NO el puesto; se usa como
-        // fallback si el expediente no tiene cargo asignado. El nombre real se resuelve más abajo.
-        const cargo = String(authProfile?.role ?? 'Colaborador') || 'Colaborador';
+        // El rol de usuario (admin/hr…) NO es el puesto: sin cargo asignado se muestra «Colaborador».
+        // El nombre real se resuelve más abajo.
+        const cargo = 'Colaborador';
         const companyIdRaw = employeeRecord?.company_id ?? null;
 
         const jobTitleId = (employeeRecord?.job_title_id as string | null) ?? null;
@@ -248,7 +248,7 @@ export default function PerfilScreen() {
               await fetchJobTitleFunctionsBlock(jobTitleId);
 
             // Cargo real desde job_titles.name (p. ej. "CEO"). 'Tu cargo' es el placeholder que
-            // devuelve el helper cuando el registro no tiene nombre → conservamos el fallback (rol).
+            // devuelve el helper cuando el registro no tiene nombre → conservamos «Colaborador».
             const resolvedCargo =
               typeof titleLabel === 'string' && titleLabel.trim() && titleLabel.trim() !== 'Tu cargo'
                 ? titleLabel.trim()
@@ -311,7 +311,6 @@ export default function PerfilScreen() {
     employeeRecord?.job_title_id,
     employeeRecord?.hire_date,
     employeeRecord?.created_at,
-    authProfile?.role,
     authProfile?.first_name,
     authProfile?.last_name,
     employeeRecord?.first_name,

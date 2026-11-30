@@ -39,6 +39,8 @@ import {
 import { theme } from '../lib/theme';
 import { parseBranchGeo, type BranchGeo } from '../lib/geo';
 import { useAuth } from '../lib/AuthContext';
+import { PUERTAS_PANEL_GERENCIAL } from '../lib/acceso';
+import { fetchJobTitleNames } from '../lib/api';
 import { badgeText, useAvisos } from '../lib/AvisosContext';
 import { errorMessage } from '../lib/errorMessage';
 import { fetchMarkingPoints, nearestMarkingPoint, type MarkingPoint } from '../lib/markingPlaces';
@@ -59,10 +61,6 @@ Notifications.setNotificationHandler({
     shouldShowList: true,
   }),
 });
-
-/** Solo para demos / soporte: `EXPO_PUBLIC_FORCE_ADMIN_PANEL=true` en `.env`. */
-const FORCE_SHOW_ADMIN_PANEL =
-  String(process.env.EXPO_PUBLIC_FORCE_ADMIN_PANEL ?? '').toLowerCase() === 'true';
 
 /** Valores de `public.time_event_type` (p. ej. break_start / break_end). */
 const PAUSE_EVENT_START = 'break_start';
@@ -121,7 +119,6 @@ function extractClockInTimeEntryId(json: Record<string, unknown> | null): string
 type HomePerfil = {
   first_name: string | null;
   last_name: string | null;
-  role: string | null;
 };
 
 type CompanyAnnouncement = {
@@ -295,10 +292,20 @@ async function sendClockInToServer(body: ClockInSendBody): Promise<ClockInSendRe
 export default function HomeScreen() {
   const navigation = useNavigation<TabCompositeNavigation<'Home'>>();
   const { unread: unreadAvisos } = useAvisos();
-  const { session, authProfile, employee, refreshProfile, isOperativeEmployee } = useAuth();
+  const {
+    session,
+    authProfile,
+    employee,
+    refreshProfile,
+    isOperativeEmployee,
+    puedeAlguna,
+    accesoError,
+  } = useAuth();
   const employeeGpsConsent = employee?.is_gps_tracking_enabled === true;
   const employeeRecordId = employee?.id ?? null;
   const [perfil, setPerfil] = useState<HomePerfil | null>(null);
+  /** Cargo del expediente (`job_titles.name`) bajo el saludo; sin cargo no se muestra nada. */
+  const [cargo, setCargo] = useState<string | null>(null);
   const [isLoadingPerfil, setIsLoadingPerfil] = useState(true);
   const [companyId, setCompanyId] = useState<string | null>(null);
   const [branchGeo, setBranchGeo] = useState<BranchGeo | null>(null);
@@ -416,7 +423,6 @@ export default function HomeScreen() {
           setPerfil({
             first_name: pickNonEmpty(authProfile?.first_name, employee?.first_name),
             last_name: pickNonEmpty(authProfile?.last_name, employee?.last_name),
-            role: authProfile?.role ?? null,
           });
           setCompanyId(cid);
         }
@@ -448,8 +454,22 @@ export default function HomeScreen() {
     authProfile?.company_id,
     authProfile?.first_name,
     authProfile?.last_name,
-    authProfile?.role,
   ]);
+
+  useEffect(() => {
+    let vivo = true;
+    const jobTitleId = employee?.job_title_id ?? null;
+    if (!jobTitleId) {
+      setCargo(null);
+      return;
+    }
+    void fetchJobTitleNames([jobTitleId]).then((nombres) => {
+      if (vivo) setCargo(nombres.get(jobTitleId) ?? null);
+    });
+    return () => {
+      vivo = false;
+    };
+  }, [employee?.job_title_id]);
 
   const refreshPauseState = useCallback(async (entryId: string | null) => {
     if (!entryId) {
@@ -1459,30 +1479,22 @@ export default function HomeScreen() {
             <Text style={styles.greeting}>
               Hola, {perfil?.first_name ?? 'Empleado'} 👋
             </Text>
-            {!!perfil?.role && <Text style={styles.role}>{perfil.role}</Text>}
+            {!!cargo && <Text style={styles.cargo}>{cargo}</Text>}
             {isLoadingClockStatus && (
               <Text style={styles.clockStatusLoading}>Verificando asistencia...</Text>
             )}
-            {(() => {
-              const role = perfil?.role?.toLowerCase?.();
-              const isAdmin =
-                FORCE_SHOW_ADMIN_PANEL ||
-                role === 'admin' ||
-                role === 'superadmin' ||
-                role === 'manager';
-              if (!isAdmin) return null;
-              return (
-                <TouchableOpacity
-                  style={styles.adminPanelButton}
-                  activeOpacity={0.85}
-                  onPress={() => navigation.navigate('AdminDashboard')}
-                >
-                  <Text style={styles.adminPanelButtonText}>
-                    📊 Entrar al Panel Gerencial
-                  </Text>
-                </TouchableOpacity>
-              );
-            })()}
+            {/* Por permiso (acceso_mio): lectura en algún módulo de gestión de tu empresa. */}
+            {puedeAlguna(PUERTAS_PANEL_GERENCIAL) && (
+              <TouchableOpacity
+                style={styles.adminPanelButton}
+                activeOpacity={0.85}
+                onPress={() => navigation.navigate('AdminDashboard')}
+              >
+                <Text style={styles.adminPanelButtonText}>
+                  📊 Entrar al Panel Gerencial
+                </Text>
+              </TouchableOpacity>
+            )}
           </>
         )}
       </View>
@@ -1490,6 +1502,12 @@ export default function HomeScreen() {
       {profileLoadError && (
         <View style={styles.homeErrorWrap}>
           <Text style={styles.homeErrorText}>{profileLoadError}</Text>
+        </View>
+      )}
+
+      {accesoError && !profileLoadError && (
+        <View style={styles.homeErrorWrap}>
+          <Text style={styles.homeErrorText}>{accesoError}</Text>
         </View>
       )}
 
@@ -1735,7 +1753,7 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: theme.textPrimary,
   },
-  role: {
+  cargo: {
     marginTop: 6,
     fontSize: 14,
     color: theme.textMuted,

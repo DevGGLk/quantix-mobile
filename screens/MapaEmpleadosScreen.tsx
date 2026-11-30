@@ -6,6 +6,9 @@ import { supabase } from '../lib/supabase';
 import { theme } from '../lib/theme';
 import { MAP_REGION_WORLD_OVERVIEW, resolveAdminMapInitialRegion, type Region } from '../lib/mapInitialRegion';
 import { useAuth } from '../lib/AuthContext';
+import { mensajeSinAcceso } from '../lib/acceso';
+import { urlWeb, veoAlPersonal } from '../lib/equipoVisible';
+import { AvisoEquipoNoVisible } from '../components/AvisoEquipoNoVisible';
 
 type Profile = { first_name?: string | null; last_name?: string | null } | null;
 
@@ -102,10 +105,12 @@ const LEAFLET_HTML = `<!DOCTYPE html>
 
 export default function MapaEmpleadosScreen() {
   const insets = useSafeAreaInsets();
-  const { session, profile, employee } = useAuth();
+  const { session, employee, puede, accesoListo } = useAuth();
   const [employees, setEmployees] = useState<ActiveEmployee[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [unauthorized, setUnauthorized] = useState(false);
+  /** Tiene el permiso, pero la base aún no le deja leer al personal (lectura por rol hasta F5/F6). */
+  const [equipoNoVisible, setEquipoNoVisible] = useState(false);
   const [initialMapRegion, setInitialMapRegion] = useState<Region>(MAP_REGION_WORLD_OVERVIEW);
   const webRef = useRef<WebView | null>(null);
   const [mapReady, setMapReady] = useState(false);
@@ -117,6 +122,7 @@ export default function MapaEmpleadosScreen() {
       try {
         setIsLoading(true);
         setUnauthorized(false);
+        setEquipoNoVisible(false);
 
         const userId = session?.user?.id ?? null;
         if (!userId) {
@@ -128,9 +134,8 @@ export default function MapaEmpleadosScreen() {
         }
 
         const companyId = employee?.company_id ?? null;
-        const role = String(profile?.role ?? '').toLowerCase();
-        const allowed = role === 'admin' || role === 'manager' || role === 'superadmin';
-        if (!allowed) {
+        // Por permiso (acceso_mio): Rastreo Operativo con lectura en la empresa del expediente.
+        if (!puede('tracking', 'read', companyId)) {
           if (isMounted) {
             setUnauthorized(true);
             setEmployees([]);
@@ -210,6 +215,10 @@ export default function MapaEmpleadosScreen() {
         }
 
         if (isMounted) setEmployees(list);
+
+        // Regla 1: si la base solo le deja verse a sí mismo, el mapa sale vacío o sin nombres.
+        const veo = await veoAlPersonal(companyId, userId);
+        if (isMounted) setEquipoNoVisible(veo === false);
       } catch (e) {
         console.error('Error al cargar empleados en turno:', e);
         if (isMounted) {
@@ -225,11 +234,12 @@ export default function MapaEmpleadosScreen() {
       }
     }
 
-    load();
+    // Hasta que respondan los permisos, sigue «Cargando…» (no decide sin saber).
+    if (accesoListo) load();
     return () => {
       isMounted = false;
     };
-  }, [session?.user?.id, profile?.role, employee?.company_id, employee?.branch_id]);
+  }, [session?.user?.id, employee?.company_id, employee?.branch_id, accesoListo, puede]);
 
   // Payload de marcadores + centro para inyectar en el WebView.
   const payload = useMemo(
@@ -260,7 +270,7 @@ export default function MapaEmpleadosScreen() {
   if (!isLoading && unauthorized) {
     return (
       <View style={[styles.container, styles.centered, { paddingTop: insets.top }]}>
-        <Text style={styles.unauthorizedText}>No tienes permiso para ver el mapa de empleados.</Text>
+        <Text style={styles.unauthorizedText}>{mensajeSinAcceso('tracking', 'read')}</Text>
       </View>
     );
   }
@@ -278,7 +288,21 @@ export default function MapaEmpleadosScreen() {
         startInLoadingState={false}
       />
 
-      {!isLoading && employees.length === 0 && (
+      {!isLoading && equipoNoVisible && (
+        <View style={[styles.emptyMapOverlay, styles.avisoOverlay]}>
+          <AvisoEquipoNoVisible
+            titulo="Todavía no ves a tu equipo en el mapa"
+            texto="Tienes el permiso «Rastreo Operativo», pero los nombres y las ubicaciones del personal salen del directorio de RRHH, que por ahora en la app solo leen administración y RRHH. Por eso el mapa sale vacío o con «Empleado». Quién está en turno lo ves en la web, en Asistencia; si necesitas el mapa completo, pídeselo a RRHH."
+            acciones={
+              puede('attendance', 'read', employee?.company_id ?? null)
+                ? [{ etiqueta: 'Ver Asistencia en la web', url: urlWeb('/asistencia') }]
+                : []
+            }
+          />
+        </View>
+      )}
+
+      {!isLoading && !equipoNoVisible && employees.length === 0 && (
         <View style={styles.emptyMapOverlay} pointerEvents="none">
           <View style={styles.emptyPill}>
             <Text style={styles.emptyMapText}>
@@ -336,6 +360,9 @@ const styles = StyleSheet.create({
     left: 12,
     right: 12,
     alignItems: 'center',
+  },
+  avisoOverlay: {
+    alignItems: 'stretch',
   },
   emptyPill: {
     backgroundColor: 'rgba(255,255,255,0.95)',

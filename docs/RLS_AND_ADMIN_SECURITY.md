@@ -1,6 +1,6 @@
 # RLS, admin en móvil y APIs
 
-El **Centro de Mando** y el **mapa GPS** filtran por rol en la interfaz, pero **eso no es seguridad**: cualquier cliente puede llamar a Supabase directamente.
+El **Centro de Mando**, el **mapa GPS**, **Reportar incidencia** y **Publicar anuncio** se muestran por permiso (RPC `acceso_mio()`, el mismo motor que la web; ver `lib/acceso.ts` y `puede` en `AuthContext`), pero **eso no es seguridad**: cualquier cliente puede llamar a Supabase directamente. La base vuelve a revisar con RLS; donde la RLS todavía lee por rol (p. ej. `employees`), la pantalla avisa por qué sale vacía (`lib/equipoVisible.ts`).
 
 ## Checklist obligatorio (backend / Supabase)
 

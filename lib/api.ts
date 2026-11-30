@@ -425,6 +425,24 @@ export async function fetchOnboardingCompanyData(
   };
 }
 
+/** Nombres de cargo (`job_titles.name`) por id. Si falla, mapa vacío: el cargo es solo informativo. */
+export async function fetchJobTitleNames(jobTitleIds: string[]): Promise<Map<string, string>> {
+  const ids = [...new Set(jobTitleIds.map((x) => x.trim()).filter(Boolean))];
+  const out = new Map<string, string>();
+  if (ids.length === 0) return out;
+  const { data, error } = await supabase.from('job_titles').select('id, name').in('id', ids);
+  if (error) {
+    logApiSupabaseError('fetchJobTitleNames', error);
+    return out;
+  }
+  for (const row of (data ?? []) as { id?: unknown; name?: unknown }[]) {
+    const id = typeof row.id === 'string' ? row.id : '';
+    const name = typeof row.name === 'string' ? row.name.trim() : '';
+    if (id && name) out.set(id, name);
+  }
+  return out;
+}
+
 export async function fetchJobTitleFunctionsBlock(jobTitleId: string): Promise<{
   titleLabel: string;
   functionsDescription: string | null;
