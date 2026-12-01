@@ -76,8 +76,10 @@ async function cargarAccesoMio(): Promise<AccesoCargado> {
   }
 }
 
+// F5b del plan de accesos: sin salario ni cédula. Son «Datos sensibles» y la base va a cerrar esas
+// columnas; quien los necesita (Planilla) los pide con datos_sensibles_de, que deja ver lo propio.
 const EMPLOYEE_COLUMNS =
-  'id, user_id, company_id, branch_id, department_id, job_title_id, first_name, last_name, hire_date, salary, national_id, employee_code, employment_status, created_at, onboarding_completed, is_gps_tracking_enabled, requires_live_tracking, gps_refresh_rate_seconds';
+  'id, user_id, company_id, branch_id, department_id, job_title_id, first_name, last_name, hire_date, employee_code, employment_status, created_at, onboarding_completed, is_gps_tracking_enabled, requires_live_tracking, gps_refresh_rate_seconds';
 
 /** Códigos PostgREST/Postgres frecuentes al depurar RLS y `.single()`. */
 function describeSupabaseErrorCode(code: string | undefined): string | undefined {
@@ -209,16 +211,6 @@ function mapEmployeeRow(pick: Record<string, unknown>, uid: string): EmployeeRec
     job_title_id: (pick.job_title_id as string | null) ?? null,
     first_name: (pick.first_name as string | null) ?? null,
     last_name: (pick.last_name as string | null) ?? null,
-    salary:
-      typeof pick.salary === 'number'
-        ? pick.salary
-        : pick.salary != null
-          ? Number(pick.salary)
-          : null,
-    national_id:
-      pick.national_id != null && String(pick.national_id).trim() !== ''
-        ? String(pick.national_id).trim()
-        : null,
     employee_code:
       pick.employee_code != null && String(pick.employee_code).trim() !== ''
         ? String(pick.employee_code).trim()
@@ -261,9 +253,6 @@ export type EmployeeRecord = {
   job_title_id: string | null;
   first_name: string | null;
   last_name: string | null;
-  salary: number | null;
-  /** Documento de identidad en RRHH (`employees.national_id`). */
-  national_id: string | null;
   /** Código interno de empleado si existe en BD. */
   employee_code: string | null;
   /** Fecha contractual de ingreso (`employees.hire_date`), si existe en BD. */

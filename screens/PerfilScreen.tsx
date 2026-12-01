@@ -163,10 +163,11 @@ export default function PerfilScreen() {
         }
 
         if (empRecordId) {
-          // `select('*')` para columnas no mapeadas en contexto (fecha de ingreso).
+          // Fecha de ingreso y foto (no vienen en el contexto). Columnas explícitas: el salario y la cédula
+          // son «datos sensibles» y la base va a cerrar esas columnas (F5 del plan de accesos).
           const { data: laborRow, error: laborErr } = await supabase
             .from('employees')
-            .select('*')
+            .select('hire_date, avatar_path, avatar_updated_at')
             .eq('id', empRecordId)
             .maybeSingle();
 
