@@ -117,13 +117,20 @@ export default function PlanillaScreen() {
           return;
         }
 
-        // Documento / código desde expediente (`national_id`, `employee_code`), no desde Auth.
+        // Documento / código del expediente. La cédula es un «dato sensible» (F5 del plan de accesos): se pide a
+        // datos_sensibles_de, que siempre deja ver lo propio. Si no responde, queda el código de empleado.
         if (isMounted) {
-          const nid = employee?.national_id?.trim() ?? '';
           const code = employee?.employee_code?.trim() ?? '';
-          setCedulaOId(nid.length > 0 ? nid : code.length > 0 ? code : '—');
+          setCedulaOId(code.length > 0 ? code : '—');
           setNombre(employee?.first_name ?? '');
           setApellido(employee?.last_name ?? '');
+        }
+        if (employee?.id) {
+          const { data: sensibles } = await supabase.rpc('datos_sensibles_de', { p_employee_ids: [employee.id] });
+          const nid = String(
+            ((sensibles as Record<string, { cedula?: string | null }> | null)?.[employee.id]?.cedula ?? '') as string
+          ).trim();
+          if (isMounted && nid.length > 0) setCedulaOId(nid);
         }
 
         const companyId = employee?.company_id ?? null;
@@ -215,7 +222,6 @@ export default function PlanillaScreen() {
     employee?.company_id,
     employee?.first_name,
     employee?.last_name,
-    employee?.national_id,
     employee?.employee_code,
   ]);
 
