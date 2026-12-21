@@ -91,19 +91,39 @@ export type NearestResult = {
   inside: boolean;
 } | null;
 
-/** Punto más cercano a las coordenadas dadas (y si estamos dentro de su radio). */
-export function nearestMarkingPoint(points: MarkingPoint[], lat: number, lon: number): NearestResult {
+/** Tope de la imprecisión del GPS que se descuenta. Es el mismo que usa clock_in_secure. */
+export const TOLERANCIA_GPS_MAX_M = 50;
+
+/**
+ * Metros que se le perdonan a la lectura: su propia imprecisión, con tope. Sin dato, cero.
+ * Debe coincidir con el servidor (`distancia - least(coalesce(accuracy, 0), 50) <= radio`): si la
+ * app es más estricta, avisa «estás fuera» a gente que el servidor sí deja marcar. Pasó en Glammy
+ * Eventos: salía siempre, y un colaborador canceló cuatro veces y se quedó sin jornada (07/12/2026).
+ */
+export function toleranciaGps(accuracy: number | null | undefined): number {
+  if (accuracy == null || !Number.isFinite(accuracy) || accuracy <= 0) return 0;
+  return Math.min(accuracy, TOLERANCIA_GPS_MAX_M);
+}
+
+/** Punto más cercano a las coordenadas dadas, y si el servidor lo aceptaría desde ahí. */
+export function nearestMarkingPoint(
+  points: MarkingPoint[],
+  lat: number,
+  lon: number,
+  accuracy: number | null
+): NearestResult {
+  const tolerancia = toleranciaGps(accuracy);
   let best: NearestResult = null;
   for (const p of points) {
     const d = haversineDistanceMeters(lat, lon, p.lat, p.lon);
     if (!best || d < best.distanceMeters) {
-      best = { point: p, distanceMeters: d, inside: d <= p.radiusMeters };
+      best = { point: p, distanceMeters: d, inside: d - tolerancia <= p.radiusMeters };
     }
   }
   // Preferir un punto DENTRO aunque otro centro esté más cerca en línea recta.
   for (const p of points) {
     const d = haversineDistanceMeters(lat, lon, p.lat, p.lon);
-    if (d <= p.radiusMeters && (!best?.inside || d < best.distanceMeters)) {
+    if (d - tolerancia <= p.radiusMeters && (!best?.inside || d < best.distanceMeters)) {
       best = { point: p, distanceMeters: d, inside: true };
     }
   }
