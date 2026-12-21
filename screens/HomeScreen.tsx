@@ -996,7 +996,8 @@ export default function HomeScreen() {
       Alert.alert(
         'Parece que estás fuera de tus puntos de marcaje',
         nearestName
-          ? `Tu punto más cercano es "${nearestName}" a ${Math.round(nearestDist ?? 0)} m. El servidor validará el intento y quedará registrado.`
+          ? `Según el GPS estás a ${Math.round(nearestDist ?? 0)} m de "${nearestName}", tu punto más cercano. Acercate y volvé a intentar.\n\n` +
+            'Si ya estás ahí, tocá "Intentar igual". Si no se registra, avisale a RRHH para que revise la ubicación del punto.'
           : 'No encontramos puntos de marcaje asignados. El servidor validará el intento y quedará registrado.',
         [
           { text: 'Cancelar', style: 'cancel', onPress: () => resolve(false) },
@@ -1103,7 +1104,7 @@ export default function HomeScreen() {
       // M2 convergencia marcaje: pre-check ADVISORY multi-punto (mismo modelo
       // que el servidor: employee_marking_places). La decisión es del servidor.
       if (markingPoints.length > 0) {
-        const nearest = nearestMarkingPoint(markingPoints, coords.lat, coords.lon);
+        const nearest = nearestMarkingPoint(markingPoints, coords.lat, coords.lon, coords.accuracy);
         if (nearest && !nearest.inside) {
           const proceed = await confirmOutsideAdvisory(nearest.point.name, nearest.distanceMeters);
           if (!proceed) {
