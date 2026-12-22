@@ -45,6 +45,7 @@ import { badgeText, useAvisos } from '../lib/AvisosContext';
 import { errorMessage } from '../lib/errorMessage';
 import { fetchMarkingPoints, nearestMarkingPoint, type MarkingPoint } from '../lib/markingPlaces';
 import { obtenerUbicacionParaEntrada, PRECISION_ACEPTABLE_M } from '../lib/ubicacionEntrada';
+import { avisarSalidaALaWeb } from '../lib/salidaEquipo';
 import {
   enqueueClockIn,
   flushClockInQueue,
@@ -1355,6 +1356,14 @@ export default function HomeScreen() {
       // mirar la fila de vuelta no hay forma de saber que la jornada quedó abierta.
       const quedoAbierta =
         updated != null && (updated.clock_out == null || updated.status === 'flagged');
+
+      // Asistencia → Quién marcó: deja anotado con qué teléfono se marcó esta salida. No se
+      // espera ni se muestra; si falla, la salida igual quedó registrada.
+      const jornadaCerrada = updated?.id ?? activeTimeEntryId;
+      void supabase.auth
+        .getSession()
+        .then(({ data }) => avisarSalidaALaWeb(API_BASE, jornadaCerrada, data.session?.access_token))
+        .catch(() => undefined);
 
       if (companyId && employeeRecordId) {
         const { error: delLiveErr } = await supabase
