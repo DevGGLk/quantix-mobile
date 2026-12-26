@@ -7,6 +7,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import { AppState } from 'react-native';
 import type { PostgrestError, Session } from '@supabase/supabase-js';
 
 import { supabase } from './supabase';
@@ -20,6 +21,14 @@ import {
   type NivelesPorEmpresa,
   type PuertaAcceso,
 } from './acceso';
+import {
+  ESPERA_RED_MS,
+  borrarIdentidad,
+  conTope,
+  guardarIdentidad,
+  leerIdentidad,
+  leerSesionGuardada,
+} from './sinConexion';
 
 /** Evita sesiones colgadas si la red o PostgREST no responden. */
 const PROFILE_FETCH_TIMEOUT_MS = 20_000;
@@ -43,6 +52,11 @@ function withTimeout<T>(promiseLike: PromiseLike<T>, ms: number, label: string):
  */
 const PROFILE_COLUMNS =
   'id, email, first_name, last_name, role, holding_id, company_id';
+
+const SIN_CONEXION_MSG =
+  'Sin conexión: ves tus últimos datos guardados. Puedes marcar tu entrada; se guarda con la hora en que la marques y se envía sola cuando vuelva el internet.';
+/** Con datos guardados en pantalla, cada cuánto se vuelve a intentar cargar los de verdad. */
+const REINTENTO_DATOS_MS = 30_000;
 
 type AccesoCargado = { niveles: NivelesPorEmpresa; error: string | null };
 
@@ -336,6 +350,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [accesoListo, setAccesoListo] = useState(false);
   /** Solo vale la última carga de permisos (evita que una respuesta vieja pise a la nueva). */
   const accesoSeqRef = useRef(0);
+  /** Lo que se ve salió del teléfono (abrió sin internet): se vuelve a cargar solo, sin tapar la pantalla. */
+  const [conDatosGuardados, setConDatosGuardados] = useState(false);
+  const conDatosGuardadosRef = useRef(false);
+  /** Solo vale la última carga de perfil y expediente. */
+  const cargaSeqRef = useRef(0);
+  const cargandoRef = useRef(false);
+
+  const marcarDatosGuardados = useCallback((si: boolean) => {
+    conDatosGuardadosRef.current = si;
+    setConDatosGuardados(si);
+  }, []);
 
   const recargarAcceso = useCallback(() => {
     const seq = ++accesoSeqRef.current;
@@ -349,16 +374,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let isMounted = true;
-    supabase.auth
-      .getSession()
-      .then(({ data: { session: current } }) => {
-        if (!isMounted) return;
-        setSession(current ?? null);
-      })
-      .finally(() => {
-        if (!isMounted) return;
-        setIsSessionLoading(false);
-      });
+    void (async () => {
+      // Con la sesión vencida, getSession la renueva; sin internet insiste 30 s y contesta «sin sesión».
+      // Eso no es haber cerrado sesión: se entra con la guardada, que se renueva al volver la red.
+      const r = await conTope(
+        supabase.auth.getSession().catch((error: unknown) => ({ data: { session: null }, error })),
+        ESPERA_RED_MS,
+        null
+      );
+      const current = r?.data.session ?? (r && !r.error ? null : await leerSesionGuardada());
+      if (!isMounted) return;
+      setSession((prev) => prev ?? current);
+      setIsSessionLoading(false);
+    })();
     return () => {
       isMounted = false;
     };
@@ -367,8 +395,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, newSession) => {
+    } = supabase.auth.onAuthStateChange((event, newSession) => {
+      // Al arrancar sin internet llega vacía aunque la persona no haya cerrado sesión: decide el efecto de arriba.
+      if (event === 'INITIAL_SESSION' && !newSession) return;
       setSession(newSession ?? null);
+      if (event === 'SIGNED_OUT') void borrarIdentidad();
     });
     return () => subscription.unsubscribe();
   }, []);
@@ -435,10 +466,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const refresh = useCallback(async (): Promise<AuthRecordsSnapshot | null> => {
     const uid = session?.user?.id ?? null;
+    const seq = ++cargaSeqRef.current;
     if (!uid) {
       setProfile(null);
       setEmployee(null);
       setRecordsError(null);
+      marcarDatosGuardados(false);
       accesoSeqRef.current += 1;
       setNiveles({});
       setAccesoError(null);
@@ -448,13 +481,40 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     // Permisos aparte: no frenan la carga de la app ni el marcaje (`puede` da false mientras tanto).
     recargarAcceso();
-    setIsRecordsLoading(true);
+    cargandoRef.current = true;
+    // Si ya se ven los datos guardados, se cargan los nuevos por detrás: tapar la pantalla cortaría una marca.
+    if (!conDatosGuardadosRef.current) setIsRecordsLoading(true);
+
+    let contesto = false;
+    /** Pone los datos de la última carga correcta. Null si en este teléfono no hay de esta persona. */
+    const usarGuardados = async (soloSiNoContesto = false): Promise<AuthRecordsSnapshot | null> => {
+      const g = await leerIdentidad<AuthRecordsSnapshot>(uid);
+      if (!g?.profile || seq !== cargaSeqRef.current || (soloSiNoContesto && contesto)) return null;
+      if (!conDatosGuardadosRef.current) {
+        setProfile(g.profile);
+        setEmployee(g.employee);
+        setRecordsError(SIN_CONEXION_MSG);
+        marcarDatosGuardados(true);
+      }
+      return g;
+    };
+    const esperaRed = setTimeout(() => {
+      if (conDatosGuardadosRef.current) return;
+      void usarGuardados(true).then((g) => {
+        if (g) setIsRecordsLoading(false);
+      });
+    }, ESPERA_RED_MS);
+
     let pErr: PostgrestError | null = null;
     let eErr: PostgrestError | null = null;
     let nextProfile: ProfileRecord | null = null;
     let nextEmployee: EmployeeRecord | null = null;
 
     try {
+      // Sin sesión viva las consultas saldrían como anónimas y volverían vacías: parecería que no hay perfil.
+      const viva = await supabase.auth.getSession();
+      if (!viva.data.session) throw viva.error ?? new Error('Sin sesión activa');
+
       const bundleSelect = `${PROFILE_COLUMNS}, employees(${EMPLOYEE_COLUMNS})`;
 
       let profileRow: Record<string, unknown> | null = null;
@@ -597,10 +657,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
+      if (seq !== cargaSeqRef.current) return null;
+      contesto = true;
+      // Un error sin código es que no hubo respuesta de la base (sin red o cortada), no un rechazo.
+      if ((pErr && !pErr.code) || (eErr && !eErr.code)) {
+        const guardados = await usarGuardados();
+        if (guardados) return guardados;
+        if (seq !== cargaSeqRef.current) return null;
+      }
+      marcarDatosGuardados(false);
       setProfile(profileForState);
       setEmployee(nextEmployee);
 
       const snapshot: AuthRecordsSnapshot = { profile: profileForState, employee: nextEmployee };
+      if (!pErr && !eErr && profileForState) void guardarIdentidad(uid, snapshot);
 
       const ORPHAN_COMPANY_MSG =
         'Tu usuario no está asignado a ninguna empresa. Contacta a RRHH.';
@@ -636,6 +706,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
       logProfileFetchFailure('refresh_unexpected', uid, e instanceof Error ? e : null);
+      if (seq !== cargaSeqRef.current) return null;
+      contesto = true;
+      const guardados = await usarGuardados();
+      if (guardados || seq !== cargaSeqRef.current) return guardados;
       const isTimeout = msg.includes('Timeout');
       if (isTimeout) {
         console.error('[AuthContext] Carga de perfil cancelada por tiempo de espera.', { uid, msg });
@@ -649,14 +723,34 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
       return null;
     } finally {
-      setIsRecordsLoading(false);
+      clearTimeout(esperaRed);
+      if (seq === cargaSeqRef.current) {
+        cargandoRef.current = false;
+        setIsRecordsLoading(false);
+      }
     }
-  }, [session?.user?.id, recargarAcceso]);
+  }, [session?.user?.id, recargarAcceso, marcarDatosGuardados]);
 
   useEffect(() => {
     // En cada cambio de sesión, refrescamos el perfil + employee.
     void refresh();
   }, [refresh]);
+
+  // Con datos guardados en pantalla: volver a cargar al regresar a la app y cada 30 s, hasta que haya red.
+  useEffect(() => {
+    if (!conDatosGuardados) return;
+    const reintentar = () => {
+      if (!cargandoRef.current) void refresh();
+    };
+    const reintento = setInterval(reintentar, REINTENTO_DATOS_MS);
+    const sub = AppState.addEventListener('change', (s) => {
+      if (s === 'active') reintentar();
+    });
+    return () => {
+      clearInterval(reintento);
+      sub.remove();
+    };
+  }, [conDatosGuardados, refresh]);
 
   /** Sin empresa explícita: la del expediente (o la del perfil para cuentas sin expediente). */
   const empresaPropia = employee?.company_id ?? profile?.company_id ?? null;

@@ -47,11 +47,19 @@ import { fetchMarkingPoints, nearestMarkingPoint, type MarkingPoint } from '../l
 import { obtenerUbicacionParaEntrada, PRECISION_ACEPTABLE_M } from '../lib/ubicacionEntrada';
 import { avisarSalidaALaWeb } from '../lib/salidaEquipo';
 import {
+  abrioJornada,
+  cuandoMarco,
   enqueueClockIn,
+  esRechazoFirme,
   flushClockInQueue,
   newOfflineHash,
+  pendingClockIns,
+  textoMarcaEnviada,
+  type EstadoMarca,
+  type MarcaEnviada,
   type QueuedClockIn,
 } from '../lib/clockInQueue';
+import { conTope, ESPERA_RED_MS, esFallaDeRed } from '../lib/sinConexion';
 
 Notifications.setNotificationHandler({
   handleNotification: async () => ({
@@ -204,7 +212,8 @@ type ClockInSendBody = {
   longitude: number;
   accuracy?: number | null;
   isMocked?: boolean;
-  offlineHash?: string;
+  /** Solo en una marca que esperó en el teléfono: su identificador y la hora en que se tocó el botón. */
+  guardada?: { offlineHash: string; marcadaAt: string };
 };
 
 type ClockInSendResult =
@@ -217,14 +226,25 @@ type ClockInSendResult =
       reopened: boolean;
       reopenedClockInAt: string | null;
       message: string | null;
+      /** En qué quedó una marca que esperó sin conexión; null en una marca normal. */
+      estado: EstadoMarca | null;
     }
-  | { kind: 'rejected'; message: string; reason: string | null; status: number }
+  | { kind: 'rejected'; message: string; reason: string | null; status: number; explicado: boolean }
   /** Sin sesión válida. NO es falta de red: encolarlo lo reintentaba para siempre. */
   | { kind: 'session'; error: string }
   | { kind: 'network'; error: string };
 
 /** Sin respuesta en este tiempo se trata como sin conexión (antes el botón podía girar sin fin). */
 const CLOCK_IN_FETCH_TIMEOUT_MS = 20_000;
+
+/** Renovar la sesión sin internet insiste 30 s: pasado esto la marca se guarda y sale sola después. */
+const ESPERA_SESION_MS = 8_000;
+
+/** Sin red, cada cuánto se vuelve a intentar (enviar lo guardado, leer la asistencia) con la app abierta. */
+const REINTENTO_COLA_MS = 30_000;
+
+/** Una marca guardada hace menos de esto es la de este turno: antes de guardar otra se pregunta. */
+const MISMO_TURNO_MS = 12 * 60 * 60 * 1000;
 
 /** Antes de cerrar una jornada más corta que esto se pide confirmación (salida por error). */
 const UMBRAL_SALIDA_CORTA_S = 30 * 60;
@@ -236,7 +256,9 @@ const UMBRAL_SALIDA_CORTA_S = 30 * 60;
  */
 async function sendClockInToServer(body: ClockInSendBody): Promise<ClockInSendResult> {
   try {
-    const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+    const sesion = await conTope(supabase.auth.getSession(), ESPERA_SESION_MS, null);
+    if (!sesion || esFallaDeRed(sesion.error)) return { kind: 'network', error: 'No se pudo renovar la sesión' };
+    const { data: sessionData, error: sessionError } = sesion;
     if (sessionError || !sessionData?.session?.access_token) {
       return { kind: 'session', error: sessionError?.message ?? 'Sin sesión' };
     }
@@ -255,7 +277,8 @@ async function sendClockInToServer(body: ClockInSendBody): Promise<ClockInSendRe
         longitude: body.longitude,
         ...(body.accuracy != null ? { accuracy: body.accuracy } : {}),
         ...(body.isMocked ? { isMocked: true } : {}),
-        ...(body.offlineHash ? { offlineHash: body.offlineHash } : {}),
+        // El servidor resta las dos horas del teléfono para saber cuánto esperó: su reloj puede estar mal.
+        ...(body.guardada ? { ...body.guardada, enviadaAt: new Date().toISOString() } : {}),
         platform: 'mobile',
         app_version: appVersionString(),
       }),
@@ -271,8 +294,11 @@ async function sendClockInToServer(body: ClockInSendBody): Promise<ClockInSendRe
         message: clockInResponseErrorMessage(json, text, res.status),
         reason: typeof json?.reason === 'string' ? json.reason : null,
         status: res.status,
+        explicado: typeof json?.error === 'string',
       };
     }
+    // Una red que pide iniciar sesión (wifi de un local) contesta 200 con su propia página: no llegó.
+    if (json?.ok !== true) return { kind: 'network', error: 'La respuesta no vino de QuantixHR' };
     // `branch_name` es el punto que clock_in_secure resolvió por GPS (`v_best_name`), no la
     // sucursal de la ficha. Es lo que hay que mostrarle al multi-punto.
     const punto = typeof json?.branch_name === 'string' ? json.branch_name.trim() : '';
@@ -284,11 +310,15 @@ async function sendClockInToServer(body: ClockInSendBody): Promise<ClockInSendRe
       reopened: json?.reopened === true,
       reopenedClockInAt: typeof json?.clock_in === 'string' ? json.clock_in : null,
       message: typeof json?.message === 'string' ? json.message : null,
+      estado: typeof json?.estado === 'string' ? (json.estado as EstadoMarca) : null,
     };
   } catch (e: unknown) {
     return { kind: 'network', error: errorMessage(e) };
   }
 }
+
+const ASISTENCIA_SIN_RED_MSG =
+  'No pudimos revisar tu asistencia de hoy: parece que no hay internet. Si vas entrando, marca igual; tu entrada se guarda y se envía sola.';
 
 export default function HomeScreen() {
   const navigation = useNavigation<TabCompositeNavigation<'Home'>>();
@@ -301,7 +331,9 @@ export default function HomeScreen() {
     isOperativeEmployee,
     puedeAlguna,
     accesoError,
+    recordsError,
   } = useAuth();
+  const userId = session?.user?.id ?? null;
   const employeeGpsConsent = employee?.is_gps_tracking_enabled === true;
   const employeeRecordId = employee?.id ?? null;
   const [perfil, setPerfil] = useState<HomePerfil | null>(null);
@@ -338,11 +370,15 @@ export default function HomeScreen() {
   const punchingRef = useRef(false);
   /** Incrementarlo vuelve a leer el turno abierto desde la base (tras reenviar la cola, 409, etc.). */
   const [statusReloadKey, setStatusReloadKey] = useState(0);
+  /** Entradas marcadas sin conexión que siguen en este teléfono. */
+  const [marcasGuardadas, setMarcasGuardadas] = useState<QueuedClockIn[]>([]);
   const [isPauseActionLoading, setIsPauseActionLoading] = useState(false);
   /** Solo fallo crítico del perfil (bloquea nombre / empresa). */
   const [profileLoadError, setProfileLoadError] = useState<string | null>(null);
   /** Fallo al leer `time_entries` (estado del reloj); no usar Alert en Home para no tapar el portal. */
   const [clockStatusLoadError, setClockStatusLoadError] = useState<string | null>(null);
+  const asistenciaSinRedRef = useRef(false);
+  asistenciaSinRedRef.current = clockStatusLoadError != null;
   /** Fallo al cargar geocerca de sucursal (`branches`) cuando el empleado ya tiene `branch_id`. */
   const [branchGeoLoadError, setBranchGeoLoadError] = useState<string | null>(null);
   /** Fallos al cargar muro de inicio (noticias / eventos). */
@@ -386,31 +422,6 @@ export default function HomeScreen() {
         const cid = employee?.company_id ?? authProfile?.company_id ?? null;
         const bid = employee?.branch_id ?? null;
 
-        if (bid && cid) {
-          const { data: branchRow, error: branchErr } = await supabase
-            .from('branches')
-            .select('*')
-            .eq('id', bid)
-            .eq('company_id', cid)
-            .maybeSingle();
-          if (branchErr) {
-            console.warn('branches (geocerca):', branchErr.message);
-            captureException(branchErr, { area: 'home_branch_geo', stage: 'branches_select' });
-            if (isMounted) {
-              setBranchGeo(null);
-              setBranchGeoLoadError(
-                'No pudimos cargar la geocerca de tu sucursal. El marcaje puede bloquearse hasta que se restablezca la conexión o RRHH revise la configuración.'
-              );
-            }
-          } else if (isMounted) {
-            setBranchGeoLoadError(null);
-            setBranchGeo(parseBranchGeo(branchRow as Record<string, unknown>));
-          }
-        } else if (isMounted) {
-          setBranchGeoLoadError(null);
-          setBranchGeo(null);
-        }
-
         if (isMounted) {
           // Nombres: `profiles` es la fuente principal (Mi Portal); `employees` como respaldo RRHH.
           const pickNonEmpty = (...candidates: (string | null | undefined)[]) => {
@@ -426,6 +437,33 @@ export default function HomeScreen() {
             last_name: pickNonEmpty(authProfile?.last_name, employee?.last_name),
           });
           setCompanyId(cid);
+          // Ya se puede marcar: la geocerca de abajo es informativa y sin internet tarda en fallar.
+          setIsLoadingPerfil(false);
+        }
+
+        if (bid && cid) {
+          const { data: branchRow, error: branchErr } = await supabase
+            .from('branches')
+            .select('*')
+            .eq('id', bid)
+            .eq('company_id', cid)
+            .maybeSingle();
+          if (branchErr) {
+            console.warn('branches (geocerca):', branchErr.message);
+            captureException(branchErr, { area: 'home_branch_geo', stage: 'branches_select' });
+            if (isMounted) {
+              setBranchGeo(null);
+              setBranchGeoLoadError(
+                'No pudimos cargar la ubicación de tu sucursal. Igual puedes marcar: el sistema revisa tu punto cuando recibe la marca.'
+              );
+            }
+          } else if (isMounted) {
+            setBranchGeoLoadError(null);
+            setBranchGeo(parseBranchGeo(branchRow as Record<string, unknown>));
+          }
+        } else if (isMounted) {
+          setBranchGeoLoadError(null);
+          setBranchGeo(null);
         }
       } catch (_e: unknown) {
         if (isMounted) {
@@ -487,10 +525,17 @@ export default function HomeScreen() {
 
   useEffect(() => {
     let isMounted = true;
+    // Sin internet la consulta tarda en fallar: a los 4 s se suelta el botón. Si contesta después, vale.
+    const esperaRed = setTimeout(() => {
+      if (!isMounted) return;
+      setClockStatusLoadError(ASISTENCIA_SIN_RED_MSG);
+      setIsLoadingClockStatus(false);
+    }, ESPERA_RED_MS);
 
     async function loadTodayClockStatus() {
       try {
-        setIsLoadingClockStatus(true);
+        // Al reintentar tras un fallo de red el botón sigue disponible: se puede marcar mientras tanto.
+        if (!asistenciaSinRedRef.current) setIsLoadingClockStatus(true);
 
         if (!employeeRecordId) {
           if (isMounted) {
@@ -531,9 +576,7 @@ export default function HomeScreen() {
           console.warn('time_entries (estado reloj):', error.message);
           captureException(error, { area: 'home_clock_status', stage: 'time_entries_select' });
           if (isMounted) {
-            setClockStatusLoadError(
-              'No pudimos verificar tu asistencia de hoy. Revisa tu conexión o intenta más tarde.'
-            );
+            setClockStatusLoadError(ASISTENCIA_SIN_RED_MSG);
             setIsClockedIn(false);
             setActiveTimeEntryId(null);
             setIsOnPause(false);
@@ -586,15 +629,14 @@ export default function HomeScreen() {
         console.warn('loadTodayClockStatus:', errorMessage(e));
         captureException(e, { area: 'home_clock_status', stage: 'loadTodayClockStatus' });
         if (isMounted) {
-          setClockStatusLoadError(
-            'No pudimos verificar tu asistencia de hoy. Revisa tu conexión o intenta más tarde.'
-          );
+          setClockStatusLoadError(ASISTENCIA_SIN_RED_MSG);
           setIsClockedIn(false);
           setActiveTimeEntryId(null);
           setActiveMarkingPlace(null);
           setIsOnPause(false);
         }
       } finally {
+        clearTimeout(esperaRed);
         if (isMounted) setIsLoadingClockStatus(false);
       }
     }
@@ -602,8 +644,26 @@ export default function HomeScreen() {
     loadTodayClockStatus();
     return () => {
       isMounted = false;
+      clearTimeout(esperaRed);
     };
   }, [employeeRecordId, companyId, refreshPauseState, statusReloadKey]);
+
+  // Si no se pudo leer la asistencia, se vuelve a leer sola: quien ya marcó recupera su botón de salida.
+  const sinAsistencia = clockStatusLoadError != null;
+  useEffect(() => {
+    if (!sinAsistencia) return;
+    const releer = () => {
+      if (!punchingRef.current) setStatusReloadKey((k) => k + 1);
+    };
+    const reintento = setInterval(releer, REINTENTO_COLA_MS);
+    const sub = AppState.addEventListener('change', (s) => {
+      if (s === 'active') releer();
+    });
+    return () => {
+      clearInterval(reintento);
+      sub.remove();
+    };
+  }, [sinAsistencia]);
 
   /**
    * Telemetría en vivo (`live_locations`): solo con expediente, turno activo y consentimiento en `employees`.
@@ -1007,40 +1067,42 @@ export default function HomeScreen() {
       );
     });
 
-  /** Reintenta la cola offline; informa resultados si hubo actividad. */
-  const flushQueuedClockIns = useCallback(async (notify: boolean) => {
-    const { sent, rejectedMessages, expired } = await flushClockInQueue(async (item: QueuedClockIn) => {
+  /** Dice en qué quedó cada marca guardada que ya llegó. Termina cuando la persona cierra el aviso. */
+  const avisarMarcasEnviadas = (marcas: MarcaEnviada[]): Promise<void> =>
+    new Promise((resolve) => {
+      Alert.alert(
+        marcas.length === 1 ? 'Tu marca sin conexión ya se envió' : 'Tus marcas sin conexión ya se enviaron',
+        marcas.map(textoMarcaEnviada).join('\n\n'),
+        [{ text: 'Entendido', onPress: () => resolve() }],
+        { onDismiss: () => resolve() }
+      );
+    });
+
+  /** Envía las marcas guardadas de esta persona y devuelve las que el servidor ya contestó. */
+  const flushQueuedClockIns = useCallback(async (): Promise<MarcaEnviada[]> => {
+    const enviadas = await flushClockInQueue(userId, async (item: QueuedClockIn) => {
       const r = await sendClockInToServer({
         latitude: item.latitude,
         longitude: item.longitude,
         accuracy: item.accuracy,
         isMocked: item.isMocked,
-        offlineHash: item.offlineHash,
+        guardada: { offlineHash: item.offlineHash, marcadaAt: item.queuedAtIso },
       });
-      if (r.kind === 'ok') return { status: 'ok' as const };
-      // Dos toques sin conexión dejan dos marcajes en la cola: el segundo vuelve como
-      // duplicate_open, pero la entrada SÍ está registrada. No es un rechazo para la persona.
-      if (r.kind === 'rejected' && r.reason === 'duplicate_open') return { status: 'ok' as const };
-      if (r.kind === 'rejected') return { status: 'rejected' as const, message: r.message };
-      // Sin sesión o sin red: se conserva para el próximo intento (vence a las 4 h).
-      return { status: 'network' as const };
+      if (r.kind === 'ok') return { status: 'respondida', estado: r.estado ?? 'registrada', message: r.message };
+      if (r.kind === 'rejected' && r.reason === 'duplicate_open') {
+        return { status: 'respondida', estado: 'repetida', message: null };
+      }
+      if (r.kind === 'rejected' && esRechazoFirme(r.status, r.explicado)) {
+        return { status: 'respondida', estado: 'rechazada', message: r.message };
+      }
+      // Sin red, sin sesión o con el servidor caído: la marca se queda guardada para el próximo intento.
+      return { status: 'network' };
     });
-    // Antes: tras reenviar, la pantalla seguía en "Marcar Entrada" aunque el servidor ya había
-    // registrado la entrada; la persona volvía a tocar y recibía "Marcaje no registrado".
-    if (sent > 0) setStatusReloadKey((k) => k + 1);
-    // Rechazos y vencidos se informan SIEMPRE: antes, en el reenvío silencioso, se descartaban.
-    const parts: string[] = [];
-    if (notify && sent > 0) parts.push(`Tu marcaje guardado sin conexión ya quedó registrado.`);
-    if (rejectedMessages.length > 0) parts.push(`Un marcaje guardado sin conexión fue rechazado: ${rejectedMessages[0]}`);
-    if (expired.length > 0) {
-      const hora = new Date(expired[0].queuedAtIso).toLocaleString('es-NI', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' });
-      parts.push(
-        `Un marcaje guardado sin conexión (${hora}) venció sin poder enviarse. Pedile a RRHH que registre tu hora real.`
-      );
-    }
-    if (parts.length > 0) Alert.alert('Marcajes pendientes', parts.join('\n\n'));
-    return { sent, rejected: rejectedMessages.length, expired: expired.length };
-  }, []);
+    setMarcasGuardadas(await pendingClockIns(userId));
+    // La pantalla se pone al día: la jornada pudo abrirse con esta marca.
+    if (enviadas.length > 0) setStatusReloadKey((k) => k + 1);
+    return enviadas;
+  }, [userId]);
 
   // Puntos de marcaje del colaborador (mismo modelo que el servidor).
   useEffect(() => {
@@ -1057,21 +1119,52 @@ export default function HomeScreen() {
     };
   }, [employeeRecordId]);
 
-  // Cola offline: reintento al abrir la app y al volver a primer plano.
+  // Marcas guardadas: se envían al abrir la app, al volver a ella y cada 30 s mientras quede alguna.
+  const enviarGuardadas = useCallback(async () => {
+    // Si está marcando ahora, handleClockIn ya las envía y avisa.
+    if (punchingRef.current) return;
+    const enviadas = await flushQueuedClockIns();
+    if (enviadas.length > 0 && !punchingRef.current) void avisarMarcasEnviadas(enviadas);
+  }, [flushQueuedClockIns]);
+
   useEffect(() => {
-    void flushQueuedClockIns(true);
+    void enviarGuardadas();
     const sub = AppState.addEventListener('change', (s) => {
-      if (s === 'active') void flushQueuedClockIns(true);
+      if (s === 'active') void enviarGuardadas();
     });
     return () => sub.remove();
-  }, [flushQueuedClockIns]);
+  }, [enviarGuardadas]);
+
+  const hayGuardadas = marcasGuardadas.length > 0;
+  useEffect(() => {
+    if (!hayGuardadas) return;
+    const reintento = setInterval(() => void enviarGuardadas(), REINTENTO_COLA_MS);
+    return () => clearInterval(reintento);
+  }, [hayGuardadas, enviarGuardadas]);
+
+  /** Ya hay una entrada de este turno esperando internet: casi siempre es un segundo toque. */
+  const confirmarOtraMarca = (item: QueuedClockIn): Promise<boolean> =>
+    new Promise((resolve) => {
+      Alert.alert(
+        'Tu entrada ya está guardada',
+        `Marcaste ${cuandoMarco(item.queuedAtIso)} y se envía sola cuando vuelva el internet. No hace falta marcar otra vez.`,
+        [
+          { text: 'Guardar otra entrada', onPress: () => resolve(true) },
+          { text: 'Entendido', style: 'cancel', onPress: () => resolve(false) },
+        ],
+        { onDismiss: () => resolve(false) }
+      );
+    });
 
   const handleClockIn = async () => {
     if (isPunching || punchingRef.current) return;
+    // La hora que vale es esta, la del toque: leer el GPS y esperar a la red puede tardar.
+    const marcadaMs = Date.now();
     punchingRef.current = true;
     setIsPunching(true);
     try {
-      if (!employeeRecordId) {
+      // Si los datos no cargaron por falta de red, se marca igual: el servidor sabe quién es por su sesión.
+      if (!employeeRecordId && !recordsError) {
         Alert.alert(
           'Expediente requerido',
           'No se encontró tu registro de empleado. Contacta a RRHH para poder marcar entrada.'
@@ -1079,19 +1172,21 @@ export default function HomeScreen() {
         return;
       }
 
-      if (!companyId) {
+      if (!companyId && !recordsError) {
         Alert.alert('Error de configuración', 'No tienes una empresa asignada en tu perfil.');
         return;
       }
 
-      // Vaciar pendientes ANTES: si un marcaje guardado sin conexión se registra ahora, la persona
-      // ya tiene su entrada y no hay que mandar otra (antes terminaba en "Marcaje no registrado").
-      const previo = await flushQueuedClockIns(false);
-      if (previo.sent > 0) {
-        Alert.alert(
-          'Tu entrada ya quedó registrada',
-          'El marcaje que había quedado guardado sin conexión se acaba de registrar. Actualizamos tu pantalla.'
-        );
+      // Primero las guardadas: si una abre la jornada no hay que mandar otra. Si no la abrió (es de otro
+      // día, o estaba repetida), esta entrada se marca normal; el servidor dice si ya había una abierta.
+      const previas = await flushQueuedClockIns();
+      if (previas.length > 0) {
+        await avisarMarcasEnviadas(previas);
+        if (previas.some(abrioJornada)) return;
+      }
+      const enEspera = await pendingClockIns(userId);
+      const ultima = enEspera[enEspera.length - 1];
+      if (ultima && marcadaMs - Date.parse(ultima.queuedAtIso) < MISMO_TURNO_MS && !(await confirmarOtraMarca(ultima))) {
         return;
       }
 
@@ -1162,14 +1257,6 @@ export default function HomeScreen() {
         return;
       }
 
-      if (result.kind === 'session') {
-        Alert.alert(
-          'Tu sesión venció',
-          'Para marcar, cerrá sesión en Perfil y volvé a entrar con tu usuario. Tu marcaje no se guardó.'
-        );
-        return;
-      }
-
       if (result.kind === 'rejected') {
         // Un 5xx no deja rastro en el servidor (la transacción se revierte): se reporta desde acá.
         if (result.status >= 500) {
@@ -1211,19 +1298,39 @@ export default function HomeScreen() {
         return;
       }
 
-      // Sin respuesta del servidor: encolar offline (idempotente por hash).
-      await enqueueClockIn({
-        offlineHash: newOfflineHash(),
+      // Sin internet, o sin sesión para enviarla: se guarda con la hora del toque.
+      const marca: QueuedClockIn = {
+        offlineHash: newOfflineHash(marcadaMs),
+        ...(userId ? { userId } : {}),
         latitude: coords.lat,
         longitude: coords.lon,
         accuracy: coords.accuracy,
         isMocked: coords.mocked,
-        queuedAtIso: new Date().toISOString(),
-      });
+        queuedAtIso: new Date(marcadaMs).toISOString(),
+      };
+      const cuando = cuandoMarco(marca.queuedAtIso);
+      try {
+        await enqueueClockIn(marca);
+      } catch (e) {
+        captureException(e, { area: 'home_clock_in', stage: 'guardar_sin_conexion' });
+        Alert.alert(
+          'Tu entrada no se guardó',
+          `No hay internet y el teléfono no dejó guardar la entrada que marcaste ${cuando}: marca de nuevo cuando vuelva la conexión, o avisa a RRHH a qué hora entraste.`
+        );
+        return;
+      }
+      setMarcasGuardadas(await pendingClockIns(userId));
+      if (result.kind === 'session') {
+        Alert.alert(
+          'Tu sesión venció, pero tu entrada quedó guardada',
+          `Marcaste ${cuando}: para enviarla, cierra sesión en Perfil y vuelve a entrar con tu usuario en este mismo teléfono.`
+        );
+        return;
+      }
       Alert.alert(
-        'Sin conexión',
-        'Tu marcaje quedó guardado en el teléfono y se enviará solo cuando vuelva la conexión (hasta 4 horas). ' +
-          'La hora que queda registrada es la del envío: si tarda, avisale a RRHH tu hora real.'
+        'Sin internet: tu entrada quedó guardada',
+        `Marcaste ${cuando} y esa es la hora que vale. Se envía sola cuando vuelva el internet con la app abierta; ` +
+          'si tarda más de 5 minutos, RRHH la confirma. Para marcar tu salida sí necesitas internet.'
       );
     } catch (err) {
       console.error(err);
@@ -1567,6 +1674,15 @@ export default function HomeScreen() {
                 Marcaste en <Text style={styles.markingPlaceStrong}>{activeMarkingPlace}</Text>
               </Text>
             ) : null}
+            {marcasGuardadas.map((m) => (
+              <View key={m.offlineHash} style={styles.gpsConsentNotice}>
+                <Ionicons name="cloud-offline-outline" size={18} color={theme.warning} />
+                <Text style={styles.gpsConsentNoticeText}>
+                  Marcaste tu entrada {cuandoMarco(m.queuedAtIso)}: está guardada en este teléfono y se envía
+                  sola cuando vuelva el internet con la app abierta.
+                </Text>
+              </View>
+            ))}
             {employeeGpsConsent && gpsConsentSigned === false ? (
               <View style={styles.gpsConsentNotice}>
                 <Ionicons name="location-outline" size={18} color={theme.warning} />

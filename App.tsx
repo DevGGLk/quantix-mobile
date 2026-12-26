@@ -18,6 +18,7 @@ import MantenimientoScreen from './screens/MantenimientoScreen';
 import AvisosScreen from './screens/AvisosScreen';
 import { ThemeProvider, useTheme } from './theme';
 import { supabase } from './lib/supabase';
+import { ESPERA_RED_MS } from './lib/sinConexion';
 // Registra la tarea de ubicación en segundo plano al arrancar: Android la despierta
 // aunque no haya ninguna pantalla montada.
 import './lib/backgroundLocation';
@@ -266,14 +267,24 @@ function AppInner() {
     [releaseToMainApp]
   );
 
+  /** Persona que ya entró a la app: al recargar sus datos no se le vuelve a tapar la pantalla. */
+  const yaEntroRef = useRef<string | null>(null);
+
   useEffect(() => {
     let cancelled = false;
+    let esperaRed: ReturnType<typeof setTimeout> | undefined;
 
     async function evaluateOnboardingGate() {
       if (!session?.user?.id) {
+        yaEntroRef.current = null;
         setOnboardingGate('loading');
         return;
       }
+      const uid = session.user.id;
+      const entrar = () => {
+        yaEntroRef.current = uid;
+        setOnboardingGate('app');
+      };
 
       // Evita decisión con profile/employee aún en carga (red lenta).
       if (isLoading) {
@@ -281,19 +292,19 @@ function AppInner() {
         return;
       }
 
-      setOnboardingGate('loading');
-
       const companyId = employee?.company_id ?? null;
       const onboardingCompleted = Boolean(employee?.onboarding_completed);
 
-      if (!isOperativeEmployee) {
-        if (!cancelled) setOnboardingGate('app');
+      // Con la inducción hecha no hay nada que preguntar (y sin internet la pregunta no se contesta).
+      if (!isOperativeEmployee || !companyId || onboardingCompleted) {
+        entrar();
         return;
       }
 
-      if (!companyId) {
-        if (!cancelled) setOnboardingGate('app');
-        return;
+      if (yaEntroRef.current !== uid) {
+        setOnboardingGate('loading');
+        // Sin respuesta no se deja a nadie afuera: igual que cuando la consulta falla. Si contesta tarde, vale.
+        esperaRed = setTimeout(entrar, ESPERA_RED_MS);
       }
 
       try {
@@ -312,6 +323,7 @@ function AppInner() {
               )
             : null;
 
+        clearTimeout(esperaRed);
         const next = decideOnboardingGate({
           hasSession: true,
           isOperativeEmployee: true,
@@ -321,15 +333,18 @@ function AppInner() {
           companyFetchFailed: Boolean(companyError || !company),
         });
 
-        setOnboardingGate(next);
+        if (next === 'app') entrar();
+        else setOnboardingGate(next);
       } catch {
-        if (!cancelled) setOnboardingGate('app');
+        clearTimeout(esperaRed);
+        if (!cancelled) entrar();
       }
     }
 
     evaluateOnboardingGate();
     return () => {
       cancelled = true;
+      clearTimeout(esperaRed);
     };
   }, [
     session?.user?.id,
