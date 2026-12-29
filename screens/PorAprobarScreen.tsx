@@ -17,6 +17,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from '@react-navigation/native';
 import { theme } from '../lib/theme';
 import { contarChecklistsPorRevisar, contarPorAprobar, decidir, fmtC, misPorAprobar, registrarAcuerdo, saldoQuedaNegativo, type FilaSolicitud } from '../lib/aprobaciones';
+import { motivoYObservaciones } from '../lib/motivosPermiso';
 import { useNavigation } from '@react-navigation/native';
 import type { RootStackNavigation } from '../types/navigation';
 import RecorridoSolicitud from '../components/RecorridoSolicitud';
@@ -86,6 +87,9 @@ function Datos({ f }: { f: FilaSolicitud }) {
   }
   if (salario > 0 && (f.tipo === 'adelanto' || f.tipo === 'prestamo')) lineas.push({ k: 'Salario mensual', v: fmtC(salario) });
   if (Number(d.prestamos_saldo ?? 0) > 0) lineas.push({ k: 'Préstamos por pagar', v: fmtC(Number(d.prestamos_saldo)) });
+  const { motivo, observaciones } = d.tipo_ausencia
+    ? motivoYObservaciones(d)
+    : { motivo: d.motivo ? String(d.motivo) : null, observaciones: null };
   return (
     <View style={s.datos}>
       {lineas.map((l, i) => (
@@ -94,7 +98,13 @@ function Datos({ f }: { f: FilaSolicitud }) {
           <Text style={[s.datoV, l.alerta && { color: theme.danger }]}>{l.v}</Text>
         </View>
       ))}
-      {d.motivo ? <Text style={s.motivo}>«{String(d.motivo)}»</Text> : null}
+      {motivo ? <Text style={s.motivo}>«{motivo}»</Text> : null}
+      {observaciones ? (
+        <View>
+          <Text style={s.datoK}>Observaciones</Text>
+          <Text style={s.motivo}>«{observaciones}»</Text>
+        </View>
+      ) : null}
     </View>
   );
 }
