@@ -20,6 +20,7 @@ import { supabase } from '../lib/supabase';
 import { theme } from '../lib/theme';
 import { useAuth } from '../lib/AuthContext';
 import { errorMessage } from '../lib/errorMessage';
+import { MOTIVOS_PERMISO } from '../lib/motivosPermiso';
 
 /** Inserciones de ausencias: solo `time_off_requests` (no `employee_requests` legacy / RLS). */
 const SOLICITUDES_AUSENCIA_TABLA = 'time_off_requests' as const;
@@ -51,16 +52,6 @@ function mapLeaveTypeToRequestType(type: LeaveType): string {
 function ymdLocal(date: Date): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
-
-/** Motivos del permiso con goce y su tope legal (Art. 73 CT; paternidad Art. 67 Cn.; citación judicial sin tope, Art. 17 j CT). La base lo valida. */
-const MOTIVOS_PERMISO: { value: string; label: string }[] = [
-  { value: 'cita_medica', label: 'Cita médica' },
-  { value: 'duelo', label: 'Fallecimiento de familiar (hasta 3 días hábiles)' },
-  { value: 'matrimonio', label: 'Matrimonio (hasta 5 días hábiles)' },
-  { value: 'paternidad', label: 'Paternidad (hasta 5 días)' },
-  { value: 'citacion_judicial', label: 'Citación judicial (el tiempo necesario)' },
-  { value: 'otro', label: 'Otro' },
-];
 
 function parseHora(v: string): number | null {
   const m = /^(\d{1,2}):(\d{2})$/.exec(v.trim());
