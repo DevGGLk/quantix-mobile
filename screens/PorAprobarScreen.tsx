@@ -18,6 +18,7 @@ import { useFocusEffect } from '@react-navigation/native';
 import { theme } from '../lib/theme';
 import { contarChecklistsPorRevisar, contarPorAprobar, decidir, fmtC, misPorAprobar, registrarAcuerdo, saldoQuedaNegativo, type FilaSolicitud } from '../lib/aprobaciones';
 import { motivoYObservaciones } from '../lib/motivosPermiso';
+import { textoSaldoVacaciones } from '../lib/saldoVacacionesFiniquito';
 import { useNavigation } from '@react-navigation/native';
 import type { RootStackNavigation } from '../types/navigation';
 import RecorridoSolicitud from '../components/RecorridoSolicitud';
@@ -87,6 +88,8 @@ function Datos({ f }: { f: FilaSolicitud }) {
   }
   if (salario > 0 && (f.tipo === 'adelanto' || f.tipo === 'prestamo')) lineas.push({ k: 'Salario mensual', v: fmtC(salario) });
   if (Number(d.prestamos_saldo ?? 0) > 0) lineas.push({ k: 'Préstamos por pagar', v: fmtC(Number(d.prestamos_saldo)) });
+  // Finiquito cuyo saldo de vacaciones no cuadra: va a lo ancho, no cabe en una línea de dato.
+  const saldoVacaciones = f.tipo === 'finiquito' ? textoSaldoVacaciones(d.saldo_vacaciones) : null;
   const { motivo, observaciones } = d.tipo_ausencia
     ? motivoYObservaciones(d)
     : { motivo: d.motivo ? String(d.motivo) : null, observaciones: null };
@@ -98,6 +101,12 @@ function Datos({ f }: { f: FilaSolicitud }) {
           <Text style={[s.datoV, l.alerta && { color: theme.danger }]}>{l.v}</Text>
         </View>
       ))}
+      {saldoVacaciones ? (
+        <View>
+          <Text style={s.datoK}>El saldo de vacaciones no cuadra</Text>
+          <Text style={[s.motivo, { color: theme.danger }]}>{saldoVacaciones}</Text>
+        </View>
+      ) : null}
       {motivo ? <Text style={s.motivo}>«{motivo}»</Text> : null}
       {observaciones ? (
         <View>
